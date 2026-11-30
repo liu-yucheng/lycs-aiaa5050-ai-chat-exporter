@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIAA5050 AI Chat Exporter
 // @namespace    lycs-aiaa5050-ai-chat-exporter
-// @version      1.1.0
+// @version      1.1.1
 // @description  Export selected AI chat messages to a standalone HTML file.
 // @author       Yucheng LIU
 // @license      AGPL-3.0-or-later
