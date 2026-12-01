@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIAA5050 AI Chat Exporter
 // @namespace    lycs-aiaa5050-ai-chat-exporter
-// @version      1.1.1
+// @version      1.2.0
 // @description  Export selected AI chat messages to a standalone HTML file.
 // @author       Yucheng LIU
 // @license      AGPL-3.0-or-later
@@ -192,7 +192,15 @@ a { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; }
   height: auto;
   border-radius: 9px;
 }
+.message-content .video-export {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+}
+.message-content img.video-preface { max-height: 360px; width: auto; }
 .message-content img.video-preview { max-height: 360px; width: auto; }
+.message-content video.video-original { max-height: 480px; width: auto; }
 .message-content audio { max-width: 100%; }
 .message-content .task-checkbox { margin-right: .3em; }
 .message-content .attachment-gallery {
@@ -1746,14 +1754,26 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
       times.push(0);
     }
     const frames = [];
+    let png = '';
+    const capturePng = () => {
+      if (png) return;
+      try {
+        png = canvas.toDataURL('image/png');
+      } catch {}
+    };
     for (const time of times) {
       if (!(await seekVideo(video, time))) continue;
       const frame = readFrameIndices(video, context, targetWidth, targetHeight);
-      if (frame) frames.push(frame);
+      if (!frame) continue;
+      frames.push(frame);
+      capturePng();
     }
     if (!frames.length) {
       const frame = readFrameIndices(video, context, targetWidth, targetHeight);
-      if (frame) frames.push(frame);
+      if (frame) {
+        frames.push(frame);
+        capturePng();
+      }
     }
     if (!frames.length) return null;
     const naturalDelay = previewSeconds > 0 ? (previewSeconds / frames.length) * 100 : 100;
@@ -1761,7 +1781,8 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
       frames,
       width: targetWidth,
       height: targetHeight,
-      delay: Math.max(2, Math.min(100, Math.round(naturalDelay)))
+      delay: Math.max(2, Math.min(100, Math.round(naturalDelay))),
+      png
     };
   }
 
@@ -1821,8 +1842,64 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
     return readBlobAsDataUrl(new Blob([encoded], { type: 'image/gif' }));
   }
 
-  async function createVideoGifPreview(sourceVideo) {
+  function drawToPngDataUrl(source, width, height) {
+    if (!width || !height) return '';
+    const scale = Math.min(1, 480 / width, 320 / height);
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const context = canvas.getContext('2d');
+    if (!context) return '';
+    try {
+      context.drawImage(source, 0, 0, targetWidth, targetHeight);
+      return canvas.toDataURL('image/png');
+    } catch {
+      return '';
+    }
+  }
+
+  async function createPngPreface(sourceVideo) {
     if (!sourceVideo || sourceVideo.tagName !== 'VIDEO') return '';
+    const poster = sourceVideo.getAttribute('poster') || '';
+    const posterUrl = poster ? toAbsoluteUrl(poster, location.href) : '';
+    if (posterUrl) {
+      const image = await loadImageElement(posterUrl);
+      if (image) {
+        const png = drawToPngDataUrl(
+          image,
+          image.naturalWidth || image.width || 0,
+          image.naturalHeight || image.height || 0
+        );
+        if (png) return png;
+      }
+    }
+    return drawToPngDataUrl(sourceVideo, sourceVideo.videoWidth || 0, sourceVideo.videoHeight || 0);
+  }
+
+  function normalizeVideoDataUrl(dataUrl) {
+    if (!dataUrl) return '';
+    if (/^data:video\//i.test(dataUrl)) return dataUrl;
+    return dataUrl.replace(/^data:[^;,]*(;base64,)/, 'data:video/mp4$1');
+  }
+
+  async function fetchVideoDataUrl(sourceVideo) {
+    if (!sourceVideo) return '';
+    const source = videoSourceUrl(sourceVideo);
+    if (!source) return '';
+    try {
+      return normalizeVideoDataUrl(await fetchAsDataUrl(source, 30000));
+    } catch (error) {
+      console.warn('[AI Chat Exporter] Could not embed video:', error);
+      return '';
+    }
+  }
+
+  async function createVideoMedia(sourceVideo) {
+    const media = { png: '', gif: '', mp4: '' };
+    if (!sourceVideo || sourceVideo.tagName !== 'VIDEO') return media;
+    const mp4Promise = fetchVideoDataUrl(sourceVideo);
     const source = videoSourceUrl(sourceVideo);
     if (source) {
       const capture = await loadCaptureVideo(source);
@@ -1830,8 +1907,9 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
         try {
           const result = await captureVideoFrames(capture);
           if (result) {
+            media.png = result.png;
             const encoded = encodeGif(result.frames, result.width, result.height, result.delay);
-            return await readBlobAsDataUrl(new Blob([encoded], { type: 'image/gif' }));
+            media.gif = await readBlobAsDataUrl(new Blob([encoded], { type: 'image/gif' }));
           }
         } finally {
           capture.removeAttribute('src');
@@ -1841,23 +1919,57 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
         }
       }
     }
-    const currentFrame = await createCurrentVideoGifPreview(sourceVideo);
-    if (currentFrame) return currentFrame;
-    const poster = sourceVideo.getAttribute('poster') || '';
-    const posterUrl = poster ? toAbsoluteUrl(poster, location.href) : '';
-    if (posterUrl) {
-      const preview = await createImageGifPreview(posterUrl);
-      if (preview) return preview;
+    if (!media.gif) media.gif = await createCurrentVideoGifPreview(sourceVideo);
+    if (!media.gif) {
+      const poster = sourceVideo.getAttribute('poster') || '';
+      const posterUrl = poster ? toAbsoluteUrl(poster, location.href) : '';
+      if (posterUrl) media.gif = await createImageGifPreview(posterUrl);
     }
-    return '';
+    if (!media.png) media.png = await createPngPreface(sourceVideo);
+    media.mp4 = await mp4Promise;
+    return media;
   }
 
-  async function inlineVideoPreviews(videos) {
+  function createVideoExport(media, alt, fallbackVideo) {
+    const container = document.createElement('div');
+    container.className = 'video-export';
+    if (media.png) {
+      const preface = document.createElement('img');
+      preface.className = 'video-preface';
+      preface.setAttribute('src', media.png);
+      preface.setAttribute('alt', alt ? `${alt} (preface)` : 'Video preface');
+      container.appendChild(preface);
+    }
+    if (media.gif) {
+      const preview = document.createElement('img');
+      preview.className = 'video-preview';
+      preview.setAttribute('src', media.gif);
+      preview.setAttribute('alt', alt ? `${alt} (preview)` : 'Video preview');
+      container.appendChild(preview);
+    }
+    if (media.mp4) {
+      const movie = document.createElement('video');
+      movie.className = 'video-original';
+      movie.setAttribute('controls', '');
+      movie.setAttribute('preload', 'metadata');
+      if (media.png) movie.setAttribute('poster', media.png);
+      const source = document.createElement('source');
+      source.setAttribute('src', media.mp4);
+      source.setAttribute('type', 'video/mp4');
+      movie.appendChild(source);
+      container.appendChild(movie);
+    } else if (fallbackVideo) {
+      container.appendChild(fallbackVideo);
+    }
+    return container;
+  }
+
+  async function inlineVideoMedia(videos) {
     const list = Array.from(new Set(videos)).filter((video) => video && video.tagName === 'VIDEO');
     if (!list.length) return;
     const results = new Map();
     let cursor = 0;
-    const deadline = Date.now() + 30000;
+    const deadline = Date.now() + 90000;
     const workerCount = Math.min(3, list.length);
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < list.length && Date.now() < deadline) {
@@ -1865,23 +1977,18 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
         cursor += 1;
         const video = list[index];
         try {
-          const dataUrl = await createVideoGifPreview(video.__aiceSourceVideo);
-          if (dataUrl) results.set(video, dataUrl);
+          results.set(video, await createVideoMedia(video.__aiceSourceVideo));
         } catch (error) {
-          console.warn('[AI Chat Exporter] Could not create video preview:', error);
+          console.warn('[AI Chat Exporter] Could not export video media:', error);
         }
       }
     });
     await Promise.all(workers);
     for (const video of list) {
-      const dataUrl = results.get(video);
-      if (!dataUrl) continue;
-      const image = document.createElement('img');
-      image.className = 'video-preview';
-      image.setAttribute('src', dataUrl);
-      const alt = video.getAttribute('aria-label') || video.getAttribute('title') || 'Video preview';
-      image.setAttribute('alt', alt);
-      video.replaceWith(image);
+      const media = results.get(video);
+      if (!media) continue;
+      const alt = video.getAttribute('aria-label') || video.getAttribute('title') || '';
+      video.replaceWith(createVideoExport(media, alt, video));
     }
   }
 
@@ -2023,7 +2130,7 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
       videos.push(...Array.from(item.wrapper.querySelectorAll('video')));
     }
     await inlineImages(images, baseUrl, options.embed);
-    await inlineVideoPreviews(videos);
+    await inlineVideoMedia(videos);
 
     const needsMath = prepared.some((item) => item.wrapper.querySelector('.katex, mjx-container, math'));
     const exportDate = new Date();
