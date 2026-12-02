@@ -33,7 +33,7 @@ If the automatic detection misses a chat layout, click **Pick on page**, then cl
 - The exporter captures the messages that are currently in the page DOM.
   It also caches messages while you scroll, so a virtualized conversation keeps earlier turns.
   When you open the dialog on a long conversation,
-  it scrolls to the top and then through the whole page to cache every turn.
+  it scrolls to the top until older turns stop loading and then sweeps down to cache every turn.
   It restores your scroll position after the sweep.
   If a reply is still streaming, wait for it to finish and press **Refresh** in the dialog.
 - Image embedding uses `GM_xmlhttpRequest` (hence the broad `@connect *` permission) so images that require your session cookies can be inlined. If an image cannot be fetched, its original URL is kept.
