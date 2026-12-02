@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIAA5050 AI Chat Exporter
 // @namespace    lycs-aiaa5050-ai-chat-exporter
-// @version      1.2.0
+// @version      1.3.6
 // @description  Export selected AI chat messages to a standalone HTML file.
 // @author       Yucheng LIU
 // @license      AGPL-3.0-or-later
@@ -210,6 +210,47 @@ a { color: #2563eb; text-decoration: underline; text-underline-offset: 2px; }
   margin-top: 10px;
 }
 .message-content .attachment-gallery img { max-height: 360px; width: auto; }
+.message-content .file-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.message-content .file-attachment {
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  background: #f8fafc;
+}
+.message-content .file-attachment-name {
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.message-content .file-attachment-meta { margin-top: 2px; color: #6b7280; font-size: 12px; }
+.message-content .file-attachment-content {
+  max-height: 520px;
+  margin: 8px 0 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #fff;
+  color: #1f2328;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.message-content .file-attachment-download { display: inline-block; margin-top: 8px; font-size: 13px; }
+body.theme-dark .message-content .file-attachment { background: #1f242e; border-color: #334155; }
+body.theme-dark .message-content .file-attachment-name { color: #e5e7eb; }
+body.theme-dark .message-content .file-attachment-meta { color: #9ca3af; }
+body.theme-dark .message-content .file-attachment-content {
+  background: #171a21;
+  border-color: #334155;
+  color: #e5e7eb;
+}
 .footer-bar {
   margin-left: 280px;
   padding: 0 40px 36px;
@@ -663,6 +704,8 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
 
   function hasMedia(el) {
     if (!el || !el.querySelector) return false;
+    if (el.matches && el.matches(FILE_ATTACHMENT_SELECTOR)) return true;
+    if (el.querySelector(FILE_ATTACHMENT_SELECTOR)) return true;
     if (el.querySelector('img, video, audio, canvas, picture, [style*="background-image"]')) return true;
     const candidates = el.querySelectorAll('[class*="image"], [class*="img"], [class*="thumb"], [class*="preview"]');
     for (const candidate of candidates) {
@@ -804,7 +847,7 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
       const message = makeMessage('assistant', assistant, root, ADAPTERS.deepseek);
       if (message) out.push(message);
     }
-    if (!out.length && hasMedia(root)) {
+    if (!out.length && (hasMedia(root) || hasUploadedFileRecords(root))) {
       const content = root.querySelector('.ds-collapsible-text') || root;
       const message = makeMessage('user', content, root, ADAPTERS.deepseek);
       if (message) out.push(message);
@@ -898,7 +941,12 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
   function extractGenericRoot(root, adapter) {
     if (!root || !root.isConnected) return [];
     const content = findBestContent(root, adapter.contentSelectors);
-    if (!content) return [];
+    if (!content) {
+      if (!hasUploadedFileRecords(root)) return [];
+      const role = detectRole(root, adapter) || 'user';
+      const message = makeMessage(role, root, root, adapter);
+      return message ? [message] : [];
+    }
     const role = detectRole(root, adapter) || (root.querySelector('.fbb737a4, .chat-user-message, .chat-question-card-wrap') ? 'user' : 'assistant');
     const message = makeMessage(role, content, root, adapter);
     return message ? [message] : [];
@@ -997,14 +1045,19 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
     const mediaRoot = findMessageWrapper(rootNode || contentNode, adapter);
     const text = normalizeText(contentNode.innerText || contentNode.textContent || '');
     const media = hasMedia(contentNode) || hasMedia(mediaRoot);
-    if (!text && !media) return null;
-    if (isNoticeText(text) && !media) return null;
+    const uploadedFiles = role === 'user' && !text
+      ? collectUploadedFiles({ role: 'user', contentNode, rootNode: mediaRoot })
+      : [];
+    if (!text && !media && !uploadedFiles.length) return null;
+    if (isNoticeText(text) && !media && !uploadedFiles.length) return null;
     if (isJunkMessage(text)) return null;
-    const preview = text || '[media]';
+    const fileNames = uploadedFiles.map((file) => file.name).join(', ');
+    const preview = text || (fileNames ? `[files] ${fileNames}` : '[media]');
     return {
       role: role === 'user' ? 'user' : 'assistant',
       contentNode,
       rootNode: mediaRoot,
+      uploadedFiles,
       preview: truncate(preview, 220),
       selected: true,
       plain: role === 'user',
@@ -1124,6 +1177,25 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
     const groupMessages = collectBySiblingGroups(adapter);
     if (scoreMessages(groupMessages) > scoreMessages(best)) best = groupMessages;
 
+    best = dedupeMessages(best);
+    inferRoles(best);
+    return sortMessages(best);
+  }
+
+  /**
+   * Collect the rendered messages without the expensive sibling scan.
+   *
+   * @param {object} adapter The active platform adapter.
+   * @returns {object[]} The rendered messages.
+   */
+  function collectRenderedMessages(adapter) {
+    const roots = [];
+    for (const selector of adapter.rootSelectors || []) {
+      roots.push(...$$(selector));
+    }
+    let best = collectFromRoots(roots, adapter);
+    const markerMessages = collectByMarkers(adapter);
+    if (scoreMessages(markerMessages) > scoreMessages(best)) best = markerMessages;
     best = dedupeMessages(best);
     inferRoles(best);
     return sortMessages(best);
@@ -1527,6 +1599,1143 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
       if (src) existing.add(src);
     }
     if (gallery.children.length) wrapper.appendChild(gallery);
+  }
+
+  /**
+   * The selector for the file cards in a chat message.
+   */
+  const FILE_ATTACHMENT_SELECTOR = [
+    '[class*="file-card"]', '[class*="file-list"]', '[class*="fileitem"]',
+    '[class*="file-item"]', '[class*="file_item"]', '[class*="attachment"]',
+    '[class*="upload-file"]', '[class*="uploaded-file"]', '[data-file-id]',
+    '[data-file-name]', '[data-filename]', '[data-file-url]', '[data-download-url]'
+  ].join(',');
+
+  /**
+   * The file extensions that the exporter renders as text.
+   */
+  const TEXT_FILE_EXTENSIONS = new Set([
+    'txt', 'text', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'html', 'htm',
+    'css', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'py', 'java', 'c', 'h', 'cpp', 'hpp',
+    'cs', 'go', 'rs', 'rb', 'php', 'sh', 'bash', 'bat', 'ps1', 'yaml', 'yml', 'toml',
+    'ini', 'cfg', 'conf', 'log', 'sql', 'r', 'rmd', 'ipynb', 'm', 'mm', 'tex', 'bib',
+    'srt', 'vtt', 'lua', 'pl', 'pm', 'kt', 'kts', 'swift', 'dart', 'scala', 'clj',
+    'ex', 'exs', 'erl', 'hrl', 'fs', 'fsx', 'vue', 'svelte', 'astro'
+  ]);
+
+  /**
+   * The file extensions that the exporter already handles as images.
+   */
+  const IMAGE_FILE_EXTENSIONS = new Set([
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic', 'heif', 'ico'
+  ]);
+
+  /**
+   * The file extensions that the exporter already handles as videos.
+   */
+  const VIDEO_FILE_EXTENSIONS = new Set([
+    'mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', 'mpeg', 'mpg', 'ogv'
+  ]);
+
+  /**
+   * The file extensions that the exporter reads as a PDF document.
+   */
+  const PDF_FILE_EXTENSIONS = new Set(['pdf']);
+
+  /**
+   * The file extensions that the exporter reads as an Office document.
+   */
+  const OFFICE_DOCUMENT_EXTENSIONS = new Set(['docx', 'pptx', 'xlsx']);
+
+  /**
+   * The file extensions that identify a file link in a chat message.
+   */
+  const FILE_LINK_EXTENSIONS = new Set([
+    ...TEXT_FILE_EXTENSIONS, ...IMAGE_FILE_EXTENSIONS, ...VIDEO_FILE_EXTENSIONS,
+    ...PDF_FILE_EXTENSIONS, ...OFFICE_DOCUMENT_EXTENSIONS,
+    'doc', 'ppt', 'xls', 'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz',
+    'mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'epub', 'mobi'
+  ]);
+
+  /**
+   * The media type pattern for text content.
+   */
+  const TEXT_MEDIA_TYPE_PATTERN =
+    /^(text\/|application\/(json|xml|javascript|ecmascript|x-httpd-php|x-sh|yaml|sql|rtf))/i;
+
+  /**
+   * The web address of the PDF text extraction library.
+   */
+  const PDFJS_SOURCE_URL =
+    'https://cdn.jsdelivr.net/npm/pdfjs-dist@2.16.105/legacy/build/pdf.min.js';
+
+  /**
+   * The web address of the PDF text extraction worker.
+   */
+  const PDFJS_WORKER_URL =
+    'https://cdn.jsdelivr.net/npm/pdfjs-dist@2.16.105/legacy/build/pdf.worker.min.js';
+
+  /**
+   * The web address of the ZIP archive library.
+   */
+  const JSZIP_SOURCE_URL = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js';
+
+  /**
+   * The list of script libraries that the exporter loads on demand.
+   */
+  const LIBRARY_URLS = {
+    pdfjs: { source: PDFJS_SOURCE_URL, globalName: 'pdfjsLib', promise: null },
+    pdfjsWorker: { source: PDFJS_WORKER_URL, globalName: 'pdfjsWorker', promise: null },
+    jszip: { source: JSZIP_SOURCE_URL, globalName: 'JSZip', promise: null }
+  };
+
+  /**
+   * The maximum number of parent fibers to inspect for a file card.
+   */
+  const MAX_FILE_FIBER_DEPTH = 6;
+
+  /**
+   * The maximum number of parent fibers to inspect while scanning a message.
+   */
+  const MAX_FILE_SCAN_DEPTH = 5;
+
+  /**
+   * The maximum number of parent fibers to inspect in a turn with no text.
+   */
+  const MAX_FILE_ONLY_DEPTH = 3;
+
+  /**
+   * The maximum number of message elements to scan for a file card.
+   */
+  const MAX_FILE_SCAN_ELEMENTS = 1500;
+
+  /**
+   * Return the first nonempty string from the supplied values.
+   *
+   * @param {...unknown} values The candidate values.
+   * @returns {string} The first nonempty string, or an empty string.
+   */
+  function firstNonEmptyString(...values) {
+    for (const value of values) {
+      if (typeof value === 'string' && value.trim()) return value;
+    }
+    return '';
+  }
+
+  /**
+   * Return the first nonempty identifier from the supplied values.
+   *
+   * @param {...unknown} values The candidate values.
+   * @returns {string} The first nonempty identifier, or an empty string.
+   */
+  function firstIdentifier(...values) {
+    for (const value of values) {
+      if (typeof value === 'string' && value.trim()) return value.trim();
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    }
+    return '';
+  }
+
+  /**
+   * Return the first positive finite number from the supplied values.
+   *
+   * @param {...unknown} values The candidate values.
+   * @returns {number} The first positive finite number, or zero.
+   */
+  function firstPositiveNumber(...values) {
+    for (const value of values) {
+      const number = Number(value);
+      if (Number.isFinite(number) && number > 0) return number;
+    }
+    return 0;
+  }
+
+  /**
+   * Return the lowercase extension of a file name.
+   *
+   * @param {string} name The file name.
+   * @returns {string} The lowercase extension without the dot, or an empty string.
+   */
+  function fileExtensionOf(name) {
+    const match = /\.([A-Za-z0-9]{1,12})$/.exec(String(name || '').trim());
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  /**
+   * Format a byte count as a short human-readable size.
+   *
+   * @param {number} value The byte count.
+   * @returns {string} The formatted size, or an empty string.
+   */
+  function formatFileSize(value) {
+    const size = Number(value) || 0;
+    if (!size) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let amount = size;
+    let unitIndex = 0;
+    while (amount >= 1024 && unitIndex < units.length - 1) {
+      amount /= 1024;
+      unitIndex += 1;
+    }
+    const text = Number.isInteger(amount) ? String(amount) : amount.toFixed(2);
+    return `${text} ${units[unitIndex]}`;
+  }
+
+  /**
+   * Return the React fiber that is attached to a document element.
+   *
+   * @param {Element} element The document element.
+   * @returns {object|null} The React fiber, or null when the element has none.
+   */
+  function reactFiberOf(element) {
+    if (!element) return null;
+    for (const key of Object.keys(element)) {
+      if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) {
+        return element[key] || null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Convert a component property value into a normalized uploaded file record.
+   *
+   * @param {unknown} value The candidate property value.
+   * @returns {object|null} The uploaded file record, or null when the value is not a file.
+   */
+  function fileRecordFromValue(value) {
+    if (!value || typeof value !== 'object') return null;
+    const file = value.file && typeof value.file === 'object' ? value.file : value;
+    const name = firstNonEmptyString(
+      value.fileName, value.file_name, value.filename,
+      file.fileName, file.file_name, file.name, value.name
+    );
+    if (!name) return null;
+    const hintKeys = [
+      'fileName', 'file_name', 'signedPath', 'signed_path', 'fileUrl', 'file_url',
+      'fileId', 'file_id', 'fileSize', 'file_size', 'isImage', 'mediaType', 'media_type',
+      'fileType', 'file_type', 'mimeType', 'mime_type', 'file'
+    ];
+    const hasFileHint = hintKeys.some((key) => key in value || key in file);
+    if (!hasFileHint) return null;
+    const data = file.data && typeof file.data === 'object' ? file.data : null;
+    const valueData = value.data && typeof value.data === 'object' ? value.data : null;
+    const content = firstNonEmptyString(
+      data && data.content, valueData && valueData.content,
+      file.content, value.content, file.text, value.text,
+      file.parsed_content, value.parsed_content
+    );
+    const url = firstNonEmptyString(
+      value.signedPath, value.signed_path, file.signedPath, file.signed_path,
+      value.file_url, value.fileUrl, value.download_url, value.downloadUrl,
+      file.file_url, file.fileUrl, file.download_url, file.downloadUrl,
+      value.url, file.url
+    );
+    const id = firstIdentifier(file.id, value.fileId, value.file_id, value.id);
+    const size = firstPositiveNumber(
+      value.fileSize, value.file_size, file.fileSize, file.file_size, file.size, value.size
+    );
+    const mediaType = firstNonEmptyString(
+      value.mimeType, value.mime_type, file.mimeType, file.mime_type,
+      value.file_type, value.fileType, file.file_type, file.fileType,
+      value.type, file.type
+    );
+    const isImage = value.isImage === true || file.isImage === true
+      || value.type === 'image' || file.type === 'image'
+      || IMAGE_FILE_EXTENSIONS.has(fileExtensionOf(name));
+    return { id, name, content, url, size, mediaType, isImage };
+  }
+
+  /**
+   * Visit the component property values that can hold uploaded file records.
+   *
+   * @param {unknown} value The property value.
+   * @param {object[]} records The output file record list.
+   * @param {WeakSet<object>} seenValues The visited property values.
+   * @param {number} depth The current recursion depth.
+   * @returns {void}
+   */
+  function visitFileValues(value, records, seenValues, depth) {
+    if (!value || typeof value !== 'object' || depth > 3) return;
+    if (value.nodeType || seenValues.has(value)) return;
+    seenValues.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 20)) visitFileValues(item, records, seenValues, depth + 1);
+      return;
+    }
+    const record = fileRecordFromValue(value);
+    if (record) records.push(record);
+    for (const key of ['file', 'files', 'item', 'fileList', 'attachment', 'attachments']) {
+      if (key in value) visitFileValues(value[key], records, seenValues, depth + 1);
+    }
+  }
+
+  /**
+   * Inspect the React fiber chain of an element for uploaded file records.
+   *
+   * @param {Element} element The document element.
+   * @param {object[]} records The output file record list.
+   * @param {WeakSet<object>} seenValues The visited property values.
+   * @param {WeakSet<object>} visitedFibers The visited fibers.
+   * @param {number} maxDepth The maximum number of parent fibers to inspect.
+   * @returns {void}
+   */
+  function inspectFileFiber(element, records, seenValues, visitedFibers, maxDepth) {
+    let fiber = reactFiberOf(element);
+    for (let depth = 0; fiber && depth < maxDepth; depth += 1, fiber = fiber.return) {
+      if (visitedFibers.has(fiber)) continue;
+      visitedFibers.add(fiber);
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== 'object') continue;
+      try {
+        visitFileValues(props, records, seenValues, 0);
+      } catch (error) {
+        console.warn('[AI Chat Exporter] Could not read a file property:', error);
+      }
+    }
+  }
+
+  /**
+   * Read the file name from a visible file card.
+   *
+   * @param {Element} card The file card element.
+   * @returns {string} The file name, or an empty string.
+   */
+  function fileCardName(card) {
+    const explicit = firstNonEmptyString(
+      card.getAttribute('data-file-name'), card.getAttribute('data-filename')
+    );
+    if (explicit) return explicit;
+    const nameNode = card.querySelector(
+      '[class*="file-name"], [class*="filename"], [class*="file-name-text"]'
+    );
+    if (nameNode) {
+      const textNode = nameNode.querySelector('[class*="name-text"], [class*="-text"]');
+      const extensionNode = nameNode.querySelector('[class*="name-ext"], [class*="-ext"]');
+      const text = textNode ? textNode.textContent || '' : '';
+      const extension = extensionNode ? extensionNode.textContent || '' : '';
+      const combined = `${text}${extension}`.trim();
+      if (combined) return combined;
+      const fallback = normalizeText(nameNode.textContent);
+      if (fallback) return fallback;
+    }
+    const downloadLink = card.querySelector('a[download]');
+    const downloadName = downloadLink && downloadLink.getAttribute('download');
+    if (downloadName) return downloadName;
+    const title = firstNonEmptyString(card.getAttribute('title'), card.getAttribute('aria-label'));
+    return title && /\.[A-Za-z0-9]{1,12}$/.test(title) ? title : '';
+  }
+
+  /**
+   * Build an uploaded file record from a visible file card when no React data exists.
+   *
+   * @param {Element} card The file card element.
+   * @returns {object|null} The uploaded file record, or null.
+   */
+  function fileCardRecord(card) {
+    const name = fileCardName(card);
+    if (!name) return null;
+    const link = card.matches('a[href]') ? card : card.querySelector('a[href]');
+    const downloadLink = card.querySelector('a[download]');
+    const url = firstNonEmptyString(
+      card.getAttribute('data-file-url'), card.getAttribute('data-url'),
+      card.getAttribute('data-download-url'),
+      downloadLink && downloadLink.getAttribute('href'),
+      link && link.getAttribute('href')
+    );
+    const sizeText = normalizeText(card.textContent);
+    const sizeMatch = /(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)\b/i.exec(sizeText);
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const size = sizeMatch
+      ? Math.round(Number(sizeMatch[1]) * Math.pow(1024, units.indexOf(sizeMatch[2].toUpperCase())))
+      : 0;
+    const preview = card.querySelector('pre');
+    const content = preview ? String(preview.textContent || '').trim() : '';
+    return {
+      id: firstIdentifier(card.getAttribute('data-file-id')),
+      name,
+      content,
+      url,
+      size,
+      mediaType: '',
+      isImage: IMAGE_FILE_EXTENSIONS.has(fileExtensionOf(name))
+    };
+  }
+
+  /**
+   * Return true when an uploaded file is already exported as a preview.
+   *
+   * @param {object} record The uploaded file record.
+   * @returns {boolean} True for an image or a video.
+   */
+  function isSkippedUploadedFile(record) {
+    const extension = fileExtensionOf(record.name);
+    return record.isImage || IMAGE_FILE_EXTENSIONS.has(extension) || VIDEO_FILE_EXTENSIONS.has(extension);
+  }
+
+  /**
+   * Return the file name that a link shows or points to.
+   *
+   * @param {Element} anchor The link element.
+   * @param {string} href The link address.
+   * @returns {string} The file name, or an empty string.
+   */
+  function fileNameFromLink(anchor, href) {
+    const explicit = firstNonEmptyString(
+      anchor.getAttribute('download'),
+      anchor.getAttribute('data-file-name'),
+      anchor.getAttribute('data-filename')
+    );
+    if (explicit) return explicit;
+    const linkText = normalizeText(anchor.textContent);
+    const textMatch = /([^\s/]+\.([A-Za-z0-9]{1,12}))\b/.exec(linkText);
+    if (textMatch && FILE_LINK_EXTENSIONS.has(textMatch[2].toLowerCase())) return textMatch[1];
+    try {
+      const url = new URL(href, location.href);
+      const segment = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
+      if (FILE_LINK_EXTENSIONS.has(fileExtensionOf(segment))) return segment;
+    } catch {
+      return '';
+    }
+    return '';
+  }
+
+  /**
+   * Return true when a link points to an uploaded file.
+   *
+   * @param {Element} anchor The link element.
+   * @param {string} href The link address.
+   * @returns {boolean} True when the link is a file link.
+   */
+  function isLikelyFileLink(anchor, href) {
+    if (!href || /^(javascript:|vbscript:|mailto:|tel:|#)/i.test(href)) return false;
+    if (anchor.hasAttribute('download')) return true;
+    if (/^(blob:|data:)/i.test(href)) return true;
+    let url = null;
+    try {
+      url = new URL(href, location.href);
+    } catch {
+      return false;
+    }
+    const hasFileExtension = FILE_LINK_EXTENSIONS.has(fileExtensionOf(fileNameFromLink(anchor, href)));
+    const hasFilePath = /\/(?:files?|attachments?|downloads?)\b/i.test(url.pathname);
+    return hasFileExtension && (hasFilePath || url.hostname === location.hostname);
+  }
+
+  /**
+   * Build an uploaded file record from a file link in the message.
+   *
+   * @param {Element} anchor The link element.
+   * @returns {object|null} The uploaded file record, or null.
+   */
+  function fileLinkRecord(anchor) {
+    if (!anchor || isInChrome(anchor)) return null;
+    const href = anchor.getAttribute('href') || '';
+    if (!isLikelyFileLink(anchor, href)) return null;
+    const name = fileNameFromLink(anchor, href) || 'Uploaded file';
+    return {
+      id: firstIdentifier(anchor.getAttribute('data-file-id')),
+      name,
+      content: '',
+      url: href,
+      size: 0,
+      mediaType: '',
+      isImage: IMAGE_FILE_EXTENSIONS.has(fileExtensionOf(name))
+    };
+  }
+
+  /**
+   * Collect uploaded file records from file links in a message.
+   *
+   * @param {Element} root The message root element.
+   * @returns {object[]} The uploaded file records.
+   */
+  function collectFileLinkRecords(root) {
+    if (!root || !root.querySelectorAll) return [];
+    const records = [];
+    for (const anchor of Array.from(root.querySelectorAll('a[href]'))) {
+      const record = fileLinkRecord(anchor);
+      if (record) records.push(record);
+    }
+    return records;
+  }
+
+  /**
+   * Merge duplicate uploaded file records and keep the most complete data.
+   *
+   * @param {object[]} records The uploaded file records.
+   * @returns {object[]} The deduplicated records.
+   */
+  function dedupeUploadedFiles(records) {
+    const byName = new Map();
+    const output = [];
+    for (const record of records) {
+      const key = record.name.toLowerCase();
+      const bucket = byName.get(key) || [];
+      const existing = bucket.find((item) => !item.size || !record.size || item.size === record.size);
+      if (!existing) {
+        bucket.push(record);
+        byName.set(key, bucket);
+        output.push(record);
+        continue;
+      }
+      existing.content = existing.content || record.content;
+      existing.url = existing.url || record.url;
+      existing.id = existing.id || record.id;
+      existing.mediaType = existing.mediaType || record.mediaType;
+      existing.isImage = existing.isImage || record.isImage;
+      if (!existing.size) existing.size = record.size;
+    }
+    return output;
+  }
+
+  /**
+   * Return true when a file name is visible in the message text.
+   *
+   * @param {string} name The file name.
+   * @param {string} text The normalized message text.
+   * @returns {boolean} True when the name or a long enough prefix is visible.
+   */
+  function isUploadedFileNameVisible(name, text) {
+    const normalizedName = normalizeText(name);
+    if (!normalizedName || !text) return false;
+    if (text.includes(normalizedName)) return true;
+    const prefix = Array.from(normalizedName).slice(0, 12).join('');
+    return prefix.length >= 4 && text.includes(prefix);
+  }
+
+  /**
+   * Collect the files that the user uploaded in one message.
+   *
+   * @param {object} message The message record.
+   * @returns {object[]} The uploaded file records.
+   */
+  function collectUploadedFiles(message) {
+    if (!message || message.role !== 'user') return [];
+    const root = message.rootNode || message.contentNode;
+    if (!root || !root.querySelectorAll) return [];
+    const records = [];
+    const extraRecords = [];
+    const seenValues = new WeakSet();
+    const visitedFibers = new WeakSet();
+    const text = normalizeText(root.textContent || '');
+    const candidates = [root, ...Array.from(root.querySelectorAll(FILE_ATTACHMENT_SELECTOR))];
+    for (const candidate of candidates) {
+      inspectFileFiber(candidate, records, seenValues, visitedFibers, MAX_FILE_FIBER_DEPTH);
+    }
+    if (!records.length) {
+      const descendants = Array.from(root.querySelectorAll('*'));
+      const elements = text ? [root, ...descendants] : descendants;
+      const depth = text ? MAX_FILE_SCAN_DEPTH : MAX_FILE_ONLY_DEPTH;
+      for (const element of elements.slice(0, MAX_FILE_SCAN_ELEMENTS)) {
+        inspectFileFiber(element, extraRecords, seenValues, visitedFibers, depth);
+        if (extraRecords.length >= 40) break;
+      }
+    }
+    for (const candidate of candidates) {
+      const record = fileCardRecord(candidate);
+      if (record) records.push(record);
+    }
+    records.push(...collectFileLinkRecords(root));
+    const visibleExtras = text
+      ? extraRecords.filter((record) => isUploadedFileNameVisible(record.name, text))
+      : extraRecords;
+    return dedupeUploadedFiles([...records, ...visibleExtras])
+      .filter((record) => !isSkippedUploadedFile(record));
+  }
+
+  /**
+   * Return true when an element contains an uploaded file record.
+   *
+   * @param {Element} root The message root element.
+   * @returns {boolean} True when the element contains an uploaded file.
+   */
+  function hasUploadedFileRecords(root) {
+    if (!root || !root.querySelectorAll) return false;
+    try {
+      return collectUploadedFiles({ role: 'user', contentNode: root, rootNode: root }).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resolve the download address of an uploaded file.
+   *
+   * @param {object} record The uploaded file record.
+   * @param {object} adapter The active platform adapter.
+   * @returns {string} The resolved address, or an empty string.
+   */
+  function resolveUploadedFileUrl(record, adapter) {
+    const value = firstNonEmptyString(record.url);
+    if (value) {
+      if (/^(data:|blob:)/i.test(value)) return value;
+      if (adapter && adapter.id === 'deepseek' && value.startsWith('/')) {
+        const prefix = value.startsWith('/api/') ? '' : '/api';
+        const base = `https://files.deepseeksvc.com${prefix}${value}`;
+        if (/[?&]ty=/i.test(value)) return base;
+        return `${base}${value.includes('?') ? '&' : '?'}ty=r`;
+      }
+      return toAbsoluteUrl(value, location.href);
+    }
+    if (adapter && adapter.id === 'qwen' && record.id) {
+      return `${location.origin}/api/v1/files/${encodeURIComponent(record.id)}/content`;
+    }
+    return '';
+  }
+
+  /**
+   * Return true when an uploaded file can be shown as text.
+   *
+   * @param {object} record The uploaded file record.
+   * @returns {boolean} True for a text file.
+   */
+  function isTextUploadedFile(record) {
+    if (TEXT_FILE_EXTENSIONS.has(fileExtensionOf(record.name))) return true;
+    return TEXT_MEDIA_TYPE_PATTERN.test(String(record.mediaType || ''));
+  }
+
+  /**
+   * Decode the text payload of a data address.
+   *
+   * @param {string} dataUrl The data address.
+   * @returns {string} The decoded text, or an empty string.
+   */
+  function decodeDataUrlText(dataUrl) {
+    const match = /^data:([^,]*),([\s\S]*)$/.exec(String(dataUrl || ''));
+    if (!match) return '';
+    const metadata = match[1] || '';
+    const payload = match[2] || '';
+    try {
+      if (/;base64/i.test(metadata)) {
+        const binary = atob(payload.replace(/\s+/g, ''));
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+          bytes[index] = binary.charCodeAt(index);
+        }
+        return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      }
+      return decodeURIComponent(payload);
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Return the media type of a data address.
+   *
+   * @param {string} dataUrl The data address.
+   * @returns {string} The media type, or an empty string.
+   */
+  function dataUrlMediaType(dataUrl) {
+    const match = /^data:([^;,]*)/i.exec(String(dataUrl || ''));
+    return match ? match[1].trim() : '';
+  }
+
+  /**
+   * Convert the base64 payload of a data address into bytes.
+   *
+   * @param {string} dataUrl The data address.
+   * @returns {Uint8Array} The decoded bytes.
+   */
+  function dataUrlToBytes(dataUrl) {
+    const match = /^data:([^,]*),([\s\S]*)$/.exec(String(dataUrl || ''));
+    if (!match || !/;base64/i.test(match[1] || '')) return new Uint8Array(0);
+    try {
+      const binary = atob((match[2] || '').replace(/\s+/g, ''));
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return bytes;
+    } catch {
+      return new Uint8Array(0);
+    }
+  }
+
+  /**
+   * Decode bytes as UTF-8 text.
+   *
+   * @param {Uint8Array} bytes The input bytes.
+   * @returns {string} The decoded text, or an empty string.
+   */
+  function decodeUtf8(bytes) {
+    if (!bytes || !bytes.length) return '';
+    try {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Decode bytes as text when the result is mostly printable.
+   *
+   * @param {Uint8Array} bytes The input bytes.
+   * @returns {string} The printable text, or an empty string.
+   */
+  function decodePrintableText(bytes) {
+    const text = decodeUtf8(bytes);
+    if (!text) return '';
+    const characters = Array.from(text);
+    let printable = 0;
+    for (const character of characters) {
+      const code = character.codePointAt(0);
+      if (code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 65533)) printable += 1;
+    }
+    return characters.length && printable / characters.length > 0.92 ? text : '';
+  }
+
+  /**
+   * Return a script library from the current global scope.
+   *
+   * @param {string} name The global library name.
+   * @returns {object|null} The library, or null.
+   */
+  function globalLibrary(name) {
+    try {
+      if (typeof globalThis !== 'undefined' && globalThis[name]) return globalThis[name];
+    } catch {
+      return null;
+    }
+    try {
+      if (typeof window !== 'undefined' && window[name]) return window[name];
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Load one script library on demand.
+   *
+   * @param {string} key The library key.
+   * @returns {Promise<object|null>} The library, or null.
+   */
+  async function loadScriptLibrary(key) {
+    const entry = LIBRARY_URLS[key];
+    if (!entry) return null;
+    const existing = globalLibrary(entry.globalName);
+    if (existing) return existing;
+    if (!entry.promise) {
+      entry.promise = (async () => {
+        const dataUrl = await fetchAsDataUrl(entry.source, 30000);
+        const source = decodeDataUrlText(dataUrl);
+        if (!source) throw new Error('The library source is empty');
+        (0, eval)(source);
+        const library = globalLibrary(entry.globalName);
+        if (!library) throw new Error('The library global is missing');
+        return library;
+      })().catch((error) => {
+        console.warn('[AI Chat Exporter] Could not load a document reader:', key, error);
+        entry.promise = null;
+        return null;
+      });
+    }
+    return entry.promise;
+  }
+
+  /**
+   * Load the PDF text extraction library.
+   *
+   * @returns {Promise<object|null>} The PDF library, or null.
+   */
+  async function loadPdfLibrary() {
+    const [library, worker] = await Promise.all([
+      loadScriptLibrary('pdfjs'),
+      loadScriptLibrary('pdfjsWorker')
+    ]);
+    if (!library) return null;
+    if (worker) {
+      try {
+        globalThis.pdfjsWorker = worker;
+        if (library.PDFWorkerUtil) library.PDFWorkerUtil.isWorkerDisabled = true;
+      } catch {
+        return null;
+      }
+    }
+    if (library.GlobalWorkerOptions) library.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+    return library;
+  }
+
+  /**
+   * Extract the text of a PDF document.
+   *
+   * @param {Uint8Array} bytes The PDF bytes.
+   * @returns {Promise<string>} The extracted text, or an empty string.
+   */
+  async function extractPdfText(bytes) {
+    if (!bytes || !bytes.length) return '';
+    const library = await loadPdfLibrary();
+    if (!library) return '';
+    let document = null;
+    try {
+      const loadingTask = library.getDocument({
+        data: bytes,
+        isEvalSupported: false,
+        useSystemFonts: true
+      });
+      document = await loadingTask.promise;
+      const pages = [];
+      for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
+        const page = await document.getPage(pageNumber);
+        const content = await page.getTextContent();
+        const lines = [];
+        let line = '';
+        for (const item of content.items) {
+          if (typeof item.str === 'string') {
+            line += item.str;
+            if (item.hasEOL) {
+              lines.push(line);
+              line = '';
+            }
+          }
+        }
+        if (line) lines.push(line);
+        pages.push(`--- Page ${pageNumber} ---\n${lines.join('\n')}`);
+        if (typeof page.cleanup === 'function') page.cleanup();
+      }
+      return pages.join('\n\n').trim();
+    } catch (error) {
+      console.warn('[AI Chat Exporter] Could not read a PDF file:', error);
+      return '';
+    } finally {
+      if (document && typeof document.destroy === 'function') {
+        try {
+          await document.destroy();
+        } catch {
+          document = null;
+        }
+      }
+    }
+  }
+
+  /**
+   * Parse an XML document.
+   *
+   * @param {string} text The XML text.
+   * @returns {Document|null} The XML document, or null.
+   */
+  function parseXmlDocument(text) {
+    try {
+      const document = new DOMParser().parseFromString(String(text || ''), 'application/xml');
+      return document.getElementsByTagName('parsererror').length ? null : document;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Return the elements with the requested local name.
+   *
+   * @param {Element} root The root element.
+   * @param {string} localName The local element name.
+   * @returns {Element[]} The matching elements.
+   */
+  function elementsByLocalName(root, localName) {
+    return Array.from(root.getElementsByTagName('*'))
+      .filter((element) => element.localName === localName);
+  }
+
+  /**
+   * Extract the text of a DOCX document.
+   *
+   * @param {object} zip The opened ZIP archive.
+   * @returns {Promise<string>} The extracted text, or an empty string.
+   */
+  async function extractDocxText(zip) {
+    const file = zip.file('word/document.xml');
+    if (!file) return '';
+    const document = parseXmlDocument(await file.async('string'));
+    if (!document) return '';
+    const lines = [];
+    for (const paragraph of elementsByLocalName(document, 'p')) {
+      let line = '';
+      for (const node of Array.from(paragraph.getElementsByTagName('*'))) {
+        if (node.localName === 't') line += node.textContent || '';
+        else if (node.localName === 'tab') line += '\t';
+        else if (node.localName === 'br' || node.localName === 'cr') line += '\n';
+      }
+      lines.push(line);
+    }
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  /**
+   * Extract the text of a PPTX document.
+   *
+   * @param {object} zip The opened ZIP archive.
+   * @returns {Promise<string>} The extracted text, or an empty string.
+   */
+  async function extractPptxText(zip) {
+    const names = Object.keys(zip.files)
+      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+      .sort((left, right) => Number(left.match(/\d+/)) - Number(right.match(/\d+/)));
+    const sections = [];
+    for (const name of names) {
+      const document = parseXmlDocument(await zip.file(name).async('string'));
+      if (!document) continue;
+      const lines = [];
+      for (const paragraph of elementsByLocalName(document, 'p')) {
+        const texts = elementsByLocalName(paragraph, 't').map((node) => node.textContent || '');
+        if (texts.length) lines.push(texts.join(''));
+      }
+      const slideNumber = Number(name.match(/\d+/));
+      sections.push(`--- Slide ${slideNumber} ---\n${lines.join('\n')}`);
+    }
+    return sections.join('\n\n').trim();
+  }
+
+  /**
+   * Extract the text of an XLSX document.
+   *
+   * @param {object} zip The opened ZIP archive.
+   * @returns {Promise<string>} The extracted text, or an empty string.
+   */
+  async function extractXlsxText(zip) {
+    const sharedStrings = [];
+    const sharedFile = zip.file('xl/sharedStrings.xml');
+    if (sharedFile) {
+      const document = parseXmlDocument(await sharedFile.async('string'));
+      if (document) {
+        for (const item of elementsByLocalName(document, 'si')) {
+          sharedStrings.push(elementsByLocalName(item, 't').map((node) => node.textContent || '').join(''));
+        }
+      }
+    }
+    const names = Object.keys(zip.files)
+      .filter((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))
+      .sort((left, right) => Number(left.match(/\d+/)) - Number(right.match(/\d+/)));
+    const sections = [];
+    for (const name of names) {
+      const document = parseXmlDocument(await zip.file(name).async('string'));
+      if (!document) continue;
+      const lines = [];
+      for (const row of elementsByLocalName(document, 'row')) {
+        const values = [];
+        for (const cell of elementsByLocalName(row, 'c')) {
+          const type = cell.getAttribute('t') || '';
+          if (type === 'inlineStr') {
+            values.push(elementsByLocalName(cell, 't').map((node) => node.textContent || '').join(''));
+            continue;
+          }
+          const valueNode = elementsByLocalName(cell, 'v')[0];
+          const raw = valueNode ? valueNode.textContent || '' : '';
+          if (type === 's') values.push(sharedStrings[Number(raw)] || '');
+          else if (type === 'b') values.push(raw === '1' ? 'TRUE' : 'FALSE');
+          else values.push(raw);
+        }
+        if (values.some(Boolean)) lines.push(values.join('\t'));
+      }
+      const sheetNumber = Number(name.match(/\d+/));
+      sections.push(`--- Sheet ${sheetNumber} ---\n${lines.join('\n')}`);
+    }
+    return sections.join('\n\n').trim();
+  }
+
+  /**
+   * Extract the text of an Office document.
+   *
+   * @param {Uint8Array} bytes The document bytes.
+   * @param {string} extension The lowercase file extension.
+   * @returns {Promise<string>} The extracted text, or an empty string.
+   */
+  async function extractOfficeText(bytes, extension) {
+    if (!bytes || !bytes.length) return '';
+    const library = await loadScriptLibrary('jszip');
+    if (!library) return '';
+    try {
+      const zip = await library.loadAsync(bytes);
+      if (extension === 'docx') return await extractDocxText(zip);
+      if (extension === 'pptx') return await extractPptxText(zip);
+      if (extension === 'xlsx') return await extractXlsxText(zip);
+      return '';
+    } catch (error) {
+      console.warn('[AI Chat Exporter] Could not read an Office file:', error);
+      return '';
+    }
+  }
+
+  /**
+   * Extract readable text from the bytes of one uploaded file.
+   *
+   * @param {object} record The uploaded file record.
+   * @param {string} dataUrl The file data address.
+   * @returns {Promise<string>} The extracted text, or an empty string.
+   */
+  async function extractUploadedFileText(record, dataUrl) {
+    const extension = fileExtensionOf(record.name);
+    const bytes = dataUrlToBytes(dataUrl);
+    if (!bytes.length) return '';
+    if (PDF_FILE_EXTENSIONS.has(extension)) {
+      const text = await extractPdfText(bytes);
+      if (text) return text;
+      const printable = decodePrintableText(bytes);
+      return printable.trimStart().startsWith('%PDF-') ? '' : printable;
+    }
+    if (OFFICE_DOCUMENT_EXTENSIONS.has(extension)) {
+      const text = await extractOfficeText(bytes, extension);
+      if (text) return text;
+      const printable = decodePrintableText(bytes);
+      return printable.startsWith('PK') ? '' : printable;
+    }
+    return decodePrintableText(bytes);
+  }
+
+  /**
+   * Return an alternate download address for a DeepSeek uploaded file.
+   *
+   * @param {object} record The uploaded file record.
+   * @param {object} adapter The active platform adapter.
+   * @returns {string} The alternate address, or an empty string.
+   */
+  function alternateUploadedFileUrl(record, adapter) {
+    const value = firstNonEmptyString(record.url);
+    if (!adapter || adapter.id !== 'deepseek' || !value.startsWith('/')) return '';
+    const prefix = value.startsWith('/api/') ? '' : '/api';
+    const base = `https://files.deepseeksvc.com${prefix}${value}`;
+    const type = /[?&]ty=([a-z])/i.exec(value);
+    const alternate = type && type[1].toLowerCase() === 't' ? 'r' : 't';
+    if (/[?&]ty=/i.test(value)) return base.replace(/([?&]ty=)[a-z]/i, `$1${alternate}`);
+    return `${base}${value.includes('?') ? '&' : '?'}ty=${alternate}`;
+  }
+
+  /**
+   * Load the text or the embedded data of one uploaded file.
+   *
+   * @param {object} record The uploaded file record.
+   * @param {object} adapter The active platform adapter.
+   * @returns {Promise<object>} The record with text, data address, and source address.
+   */
+  async function loadUploadedFile(record, adapter) {
+    const result = {
+      text: record.content || '',
+      dataUrl: '',
+      sourceUrl: resolveUploadedFileUrl(record, adapter)
+    };
+    if (result.text) return result;
+    const url = result.sourceUrl;
+    if (!url) return result;
+    const candidates = [url, alternateUploadedFileUrl(record, adapter)].filter(Boolean);
+    let dataUrl = '';
+    let lastError = null;
+    for (const candidate of candidates) {
+      try {
+        dataUrl = await fetchAsDataUrl(candidate, 20000);
+        result.sourceUrl = candidate;
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!dataUrl) {
+      console.warn('[AI Chat Exporter] Could not include an uploaded file:', record.name, lastError);
+      return result;
+    }
+    try {
+      const mediaType = dataUrlMediaType(dataUrl);
+      if (isTextUploadedFile(record) || TEXT_MEDIA_TYPE_PATTERN.test(mediaType)) {
+        result.text = decodeDataUrlText(dataUrl);
+      }
+      if (!result.text) result.text = await extractUploadedFileText(record, dataUrl);
+      if (!result.text) result.dataUrl = dataUrl;
+    } catch (error) {
+      console.warn('[AI Chat Exporter] Could not include an uploaded file:', record.name, error);
+    }
+    return result;
+  }
+
+  /**
+   * Build the exported HTML block for one message with uploaded files.
+   *
+   * @param {object[]} files The loaded uploaded file records.
+   * @returns {HTMLElement} The file attachment block.
+   */
+  function createFileAttachmentSection(files) {
+    const container = document.createElement('div');
+    container.className = 'file-attachments';
+    for (const file of files) {
+      const card = document.createElement('div');
+      card.className = 'file-attachment';
+      const heading = document.createElement('div');
+      heading.className = 'file-attachment-name';
+      heading.textContent = file.name;
+      card.appendChild(heading);
+      const meta = [formatFileSize(file.size), file.mediaType].filter(Boolean).join(' · ');
+      if (meta) {
+        const metaLine = document.createElement('div');
+        metaLine.className = 'file-attachment-meta';
+        metaLine.textContent = meta;
+        card.appendChild(metaLine);
+      }
+      if (file.text) {
+        const pre = document.createElement('pre');
+        pre.className = 'file-attachment-content';
+        pre.textContent = file.text;
+        card.appendChild(pre);
+      }
+      if (file.sourceUrl) {
+        const link = document.createElement('a');
+        link.className = 'file-attachment-download';
+        link.setAttribute('href', file.sourceUrl);
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        link.textContent = 'Open original file';
+        card.appendChild(link);
+      } else if (file.dataUrl) {
+        const link = document.createElement('a');
+        link.className = 'file-attachment-download';
+        link.setAttribute('href', file.dataUrl);
+        link.setAttribute('download', file.name);
+        link.textContent = 'Download embedded file';
+        card.appendChild(link);
+      }
+      container.appendChild(card);
+    }
+    return container;
+  }
+
+  /**
+   * Append the uploaded file contents to the prepared user messages.
+   *
+   * @param {object[]} prepared The prepared message list.
+   * @param {object} adapter The active platform adapter.
+   * @returns {Promise<void>} A promise that resolves when the files are attached.
+   */
+  async function inlineFileAttachments(prepared, adapter) {
+    const tasks = [];
+    for (const item of prepared) {
+      if (item.message.role !== 'user') continue;
+      const files = dedupeUploadedFiles([
+        ...(item.message.uploadedFiles || []),
+        ...collectUploadedFiles(item.message)
+      ]);
+      for (const file of files) tasks.push({ item, file });
+    }
+    if (!tasks.length) return;
+    const results = new Map();
+    let cursor = 0;
+    const deadline = Date.now() + 120000;
+    const workerCount = Math.min(3, tasks.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < tasks.length && Date.now() < deadline) {
+        const index = cursor;
+        cursor += 1;
+        const task = tasks[index];
+        try {
+          results.set(task, await loadUploadedFile(task.file, adapter));
+        } catch (error) {
+          console.warn('[AI Chat Exporter] Could not include an uploaded file:', task.file.name, error);
+        }
+      }
+    });
+    await Promise.all(workers);
+    for (const item of prepared) {
+      const files = tasks
+        .filter((task) => task.item === item && results.has(task))
+        .map((task) => ({ ...task.file, ...results.get(task) }));
+      if (files.length) item.wrapper.appendChild(createFileAttachmentSection(files));
+    }
   }
 
   function renderMessageContent(message, baseUrl, adapter) {
@@ -2131,6 +3340,7 @@ body.theme-compact .message-content { font-size: 14px; line-height: 1.6; }
     }
     await inlineImages(images, baseUrl, options.embed);
     await inlineVideoMedia(videos);
+    await inlineFileAttachments(prepared, adapter);
 
     const needsMath = prepared.some((item) => item.wrapper.querySelector('.katex, mjx-container, math'));
     const exportDate = new Date();
@@ -2226,6 +3436,14 @@ ${body}
     toastEl: null,
     pickBanner: null,
     messages: [],
+    messageCache: new Map(),
+    liveMessageKeys: new WeakMap(),
+    cacheSequence: 0,
+    cacheUrl: '',
+    cacheTimer: null,
+    cacheDelay: 0,
+    cacheStarted: false,
+    cacheObserver: null,
     autoTitle: 'AI Chat Export',
     titleEdited: false,
     lastUrl: '',
@@ -2336,6 +3554,369 @@ ${body}
     updateSummary();
   }
 
+  /**
+   * Return a stable identity for one rendered message element.
+   *
+   * @param {Element} root The message root element.
+   * @returns {string} The stable identity, or an empty string.
+   */
+  function stableMessageIdentity(root) {
+    const attributes = [
+      'data-message-id', 'data-virtual-list-item-key', 'data-message-index',
+      'data-index', 'data-seq-id', 'data-message-seq'
+    ];
+    let node = root;
+    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+      for (const attribute of attributes) {
+        const value = node.getAttribute ? node.getAttribute(attribute) : '';
+        if (value) return `${attribute}:${value}`;
+      }
+    }
+    return fiberMessageIdentity(root);
+  }
+
+  /**
+   * Return a stable message identity from the React component properties.
+   *
+   * @param {Element} root The message root element.
+   * @returns {string} The stable identity, or an empty string.
+   */
+  function fiberMessageIdentity(root) {
+    let fiber = reactFiberOf(root);
+    for (let depth = 0; fiber && depth < 6; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== 'object') continue;
+      const message = props.message || props.chatMessage || null;
+      const id = firstIdentifier(
+        message && message.id,
+        message && message.message_id,
+        props.messageId,
+        props.message_id
+      );
+      if (id) return `fiber:${id}`;
+    }
+    return '';
+  }
+
+  /**
+   * Return the numeric order of one rendered message.
+   *
+   * @param {Element} root The message root element.
+   * @returns {number|null} The numeric order, or null.
+   */
+  function messageNumericOrder(root) {
+    const attributes = [
+      'data-virtual-list-item-key', 'data-message-index', 'data-index',
+      'data-seq-id', 'data-message-seq'
+    ];
+    let node = root;
+    for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+      for (const attribute of attributes) {
+        const value = node.getAttribute ? node.getAttribute(attribute) : '';
+        if (value && /^-?\d+$/.test(value)) return Number(value);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Return the cache key for one rendered message.
+   *
+   * @param {object} message The message record.
+   * @returns {string} The cache key.
+   */
+  function messageCacheKey(message) {
+    const root = message.rootNode || message.contentNode;
+    const stable = stableMessageIdentity(root);
+    if (stable) return `${message.role}|${stable}`;
+    let existing = '';
+    try {
+      existing = root ? state.liveMessageKeys.get(root) || '' : '';
+    } catch {
+      existing = '';
+    }
+    if (existing) return existing;
+    const text = normalizeText(root && (root.innerText || root.textContent) || '');
+    const prefix = Array.from(text).slice(0, 120).join('');
+    const key = `${message.role}|text:${prefix}`;
+    try {
+      if (root) state.liveMessageKeys.set(root, key);
+    } catch {
+      return key;
+    }
+    return key;
+  }
+
+  /**
+   * Return the child index path from a root element to a descendant element.
+   *
+   * @param {Element} root The root element.
+   * @param {Element} node The descendant element.
+   * @returns {number[]|null} The path, or null.
+   */
+  function elementPathFromRoot(root, node) {
+    const path = [];
+    let current = node;
+    while (current && current !== root) {
+      const parent = current.parentNode;
+      if (!parent) return null;
+      path.unshift(Array.prototype.indexOf.call(parent.childNodes, current));
+      current = parent;
+    }
+    return current === root ? path : null;
+  }
+
+  /**
+   * Return the descendant element at a child index path.
+   *
+   * @param {Element} root The root element.
+   * @param {number[]} path The path.
+   * @returns {Element|null} The descendant element, or null.
+   */
+  function elementAtPath(root, path) {
+    let node = root;
+    for (const index of path || []) {
+      node = node && node.childNodes ? node.childNodes[index] : null;
+      if (!node) return null;
+    }
+    return node;
+  }
+
+  /**
+   * Return a short signature for a text value.
+   *
+   * @param {string} text The text value.
+   * @returns {string} The signature.
+   */
+  function textSignature(text) {
+    let hash = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      hash = (hash * 31 + text.charCodeAt(index)) | 0;
+    }
+    return `${text.length}:${hash}`;
+  }
+
+  /**
+   * Return a change signature for one rendered message.
+   *
+   * @param {object} message The message record.
+   * @returns {string} The signature.
+   */
+  function messageCacheSignature(message) {
+    const root = message.rootNode || message.contentNode;
+    const text = normalizeText(root && (root.innerText || root.textContent) || '');
+    const mediaCount = root && root.querySelectorAll
+      ? root.querySelectorAll('img, video, audio').length
+      : 0;
+    const fileCount = root && root.querySelectorAll
+      ? root.querySelectorAll(FILE_ATTACHMENT_SELECTOR).length
+      : 0;
+    return `${textSignature(text)}|${mediaCount}|${fileCount}`;
+  }
+
+  /**
+   * Create a detached snapshot of one rendered message.
+   *
+   * @param {object} message The message record.
+   * @param {string} key The cache key.
+   * @param {string} signature The change signature.
+   * @returns {object|null} The snapshot, or null.
+   */
+  function createMessageSnapshot(message, key, signature) {
+    const root = message.rootNode || message.contentNode;
+    if (!root || !root.cloneNode) return null;
+    const path = elementPathFromRoot(root, message.contentNode);
+    if (!path) return null;
+    const uploadedFiles = message.uploadedFiles && message.uploadedFiles.length
+      ? message.uploadedFiles.map((file) => ({ ...file }))
+      : (message.role === 'user' ? collectUploadedFiles(message).map((file) => ({ ...file })) : []);
+    return {
+      key,
+      role: message.role,
+      preview: message.preview,
+      plain: message.plain,
+      rootClone: root.cloneNode(true),
+      contentPath: path,
+      order: messageNumericOrder(root),
+      sequence: 0,
+      signature,
+      uploadedFiles
+    };
+  }
+
+  /**
+   * Restore one message record from a detached snapshot.
+   *
+   * @param {object} snapshot The message snapshot.
+   * @returns {object} The restored message record.
+   */
+  function restoreCachedMessage(snapshot) {
+    const rootNode = snapshot.rootClone.cloneNode(true);
+    const contentNode = elementAtPath(rootNode, snapshot.contentPath) || rootNode;
+    return {
+      role: snapshot.role,
+      contentNode,
+      rootNode,
+      uploadedFiles: (snapshot.uploadedFiles || []).map((file) => ({ ...file })),
+      preview: snapshot.preview,
+      selected: true,
+      plain: snapshot.plain,
+      key: snapshot.key,
+      order: snapshot.order,
+      sequence: snapshot.sequence,
+      cached: true
+    };
+  }
+
+  /**
+   * Reset the message cache when the conversation URL changes.
+   *
+   * @returns {void}
+   */
+  function ensureMessageCacheSession() {
+    if (state.cacheUrl === location.href) return;
+    state.cacheUrl = location.href;
+    state.messageCache.clear();
+    state.liveMessageKeys = new WeakMap();
+    state.cacheSequence = 0;
+  }
+
+  /**
+   * Store the currently rendered messages in the message cache.
+   *
+   * @param {object[]} liveMessages The currently rendered messages.
+   * @returns {void}
+   */
+  function cacheMessageList(liveMessages) {
+    ensureMessageCacheSession();
+    for (const message of liveMessages) {
+      const key = messageCacheKey(message);
+      message.key = key;
+      const signature = messageCacheSignature(message);
+      const existing = state.messageCache.get(key);
+      if (existing && existing.signature === signature) {
+        const order = messageNumericOrder(message.rootNode || message.contentNode);
+        if (order != null) existing.order = order;
+        continue;
+      }
+      let snapshot = null;
+      try {
+        snapshot = createMessageSnapshot(message, key, signature);
+      } catch {
+        snapshot = null;
+      }
+      if (!snapshot) continue;
+      snapshot.sequence = existing ? existing.sequence : (state.cacheSequence += 1);
+      state.messageCache.set(key, snapshot);
+    }
+    while (state.messageCache.size > 1000) {
+      const oldest = state.messageCache.keys().next().value;
+      state.messageCache.delete(oldest);
+    }
+  }
+
+  /**
+   * Cache the messages that are currently rendered in the page.
+   *
+   * @returns {void}
+   */
+  function cacheRenderedMessages() {
+    if (!state.adapter) return;
+    ensureMessageCacheSession();
+    let liveMessages = [];
+    try {
+      liveMessages = collectRenderedMessages(state.adapter);
+    } catch {
+      return;
+    }
+    cacheMessageList(liveMessages);
+  }
+
+  /**
+   * Merge the live messages with the detached message cache.
+   *
+   * @param {object[]} liveMessages The currently rendered messages.
+   * @returns {object[]} The merged messages.
+   */
+  function mergeLiveAndCachedMessages(liveMessages) {
+    const liveKeys = new Set();
+    const merged = [];
+    for (const message of liveMessages) {
+      const key = messageCacheKey(message);
+      message.key = key;
+      const snapshot = state.messageCache.get(key);
+      if (snapshot) {
+        const order = messageNumericOrder(message.rootNode || message.contentNode);
+        message.order = order != null ? order : snapshot.order;
+        message.sequence = snapshot.sequence;
+        snapshot.order = message.order;
+      }
+      liveKeys.add(key);
+      merged.push(message);
+    }
+    for (const [key, snapshot] of state.messageCache) {
+      if (liveKeys.has(key)) continue;
+      merged.push(restoreCachedMessage(snapshot));
+    }
+    const hasAllOrders = merged.every((message) => typeof message.order === 'number');
+    if (hasAllOrders) return merged.sort((left, right) => left.order - right.order);
+    return merged.sort((left, right) => (left.sequence || 0) - (right.sequence || 0));
+  }
+
+  /**
+   * Return true when a DOM mutation change affects a message element.
+   *
+   * @param {Node} node The changed node.
+   * @param {object} adapter The active platform adapter.
+   * @returns {boolean} True when the node contains or matches a message.
+   */
+  function isMessageMutationNode(node, adapter) {
+    if (!node || node.nodeType !== 1 || !adapter) return false;
+    const selectors = [...(adapter.rootSelectors || []), ...(adapter.markerRules || []).map((rule) => rule.selector)];
+    return selectors.some((selector) => {
+      try {
+        return node.matches(selector) || !!node.querySelector(selector);
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  /**
+   * Start the scroll and mutation watcher that fills the message cache.
+   *
+   * @returns {void}
+   */
+  function startMessageCache() {
+    if (state.cacheStarted) return;
+    state.cacheStarted = true;
+    const schedule = (delay) => {
+      if (state.cacheTimer && state.cacheDelay <= delay) return;
+      if (state.cacheTimer) clearTimeout(state.cacheTimer);
+      state.cacheDelay = delay;
+      state.cacheTimer = setTimeout(() => {
+        state.cacheTimer = null;
+        state.cacheDelay = 0;
+        cacheRenderedMessages();
+      }, delay);
+    };
+    document.addEventListener('scroll', () => schedule(200), true);
+    window.addEventListener('scroll', () => schedule(200), { passive: true });
+    if (typeof MutationObserver === 'function') {
+      state.cacheObserver = new MutationObserver((records) => {
+        if (records.some((record) => {
+          if (record.type !== 'childList') return false;
+          return [...record.addedNodes, ...record.removedNodes]
+            .some((node) => isMessageMutationNode(node, state.adapter));
+        })) {
+          schedule(100);
+        }
+      });
+      state.cacheObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    schedule(0);
+  }
+
   function scanAndRender() {
     const previousSelection = new Map(state.messages.map((message) => [message.key, message.selected]));
     const hadMessages = state.messages.length > 0;
@@ -2343,7 +3924,9 @@ ${body}
       state.titleEdited = false;
     }
     state.lastUrl = location.href;
-    const messages = collectMessages(state.adapter);
+    const liveMessages = collectMessages(state.adapter);
+    cacheMessageList(liveMessages);
+    const messages = mergeLiveAndCachedMessages(liveMessages);
     if (hadMessages) {
       for (const message of messages) {
         if (previousSelection.has(message.key)) {
@@ -2638,6 +4221,7 @@ ${body}
     state.pickBanner = shadow.querySelector('.pick-banner');
 
     bindUiEvents();
+    startMessageCache();
 
     if (typeof GM_registerMenuCommand === 'function') {
       GM_registerMenuCommand('Export AI chat to HTML', () => openModal(true));
