@@ -32,7 +32,9 @@ If the automatic detection misses a chat layout, click **Pick on page**, then cl
 
 - The exporter captures the messages that are currently in the page DOM.
   It also caches messages while you scroll, so a virtualized conversation keeps earlier turns.
-  Scroll through the parts you need before you open the dialog.
+  When you open the dialog on a long conversation,
+  it scrolls to the top and then through the whole page to cache every turn.
+  It restores your scroll position after the sweep.
   If a reply is still streaming, wait for it to finish and press **Refresh** in the dialog.
 - Image embedding uses `GM_xmlhttpRequest` (hence the broad `@connect *` permission) so images that require your session cookies can be inlined. If an image cannot be fetched, its original URL is kept.
 - Each video is exported as three embedded items: a base64 PNG preface, a base64 animated GIF preview, and a base64 MP4 copy of the original video. The exporter samples the first few seconds for the GIF preview. If the browser cannot decode the frames, the video poster is used instead. If the original video cannot be fetched, its original URL is kept.
