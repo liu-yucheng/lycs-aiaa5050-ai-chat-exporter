@@ -30,9 +30,21 @@ If the automatic detection misses a chat layout, click **Pick on page**, then cl
 
 ## Notes
 
-- The exporter captures the messages that are currently in the page DOM. For virtualized conversations, scroll through the parts you need first, then open the exporter. If a reply is still streaming, wait for it to finish and press **Refresh** in the dialog.
+- The exporter captures the messages that are currently in the page DOM.
+  It also caches messages while you scroll, so a virtualized conversation keeps earlier turns.
+  Scroll through the parts you need before you open the dialog.
+  If a reply is still streaming, wait for it to finish and press **Refresh** in the dialog.
 - Image embedding uses `GM_xmlhttpRequest` (hence the broad `@connect *` permission) so images that require your session cookies can be inlined. If an image cannot be fetched, its original URL is kept.
-- Uploaded and generated videos are exported as short animated GIF previews. The exporter samples the first few seconds of each video. If the browser cannot decode the frames, the video poster is used instead.
+- Each video is exported as three embedded items: a base64 PNG preface, a base64 animated GIF preview, and a base64 MP4 copy of the original video. The exporter samples the first few seconds for the GIF preview. If the browser cannot decode the frames, the video poster is used instead. If the original video cannot be fetched, its original URL is kept.
+- Files that the user uploaded in the chat are exported too.
+  A text file is shown as text content in its message.
+  A PDF, DOCX, PPTX, or XLSX file is shown as extracted text.
+  The exporter loads pdf.js and JSZip from jsDelivr when it must read such a document.
+  Each exported file also shows a link to the original file.
+  A file that cannot be read is embedded as a base64 download link.
+  A file card with no readable address keeps its name and size.
+  A file link in a user message is read in the same way.
+  A turn that contains only uploaded files still appears in the selection dialog.
 - The exported HTML is self-contained except for the optional KaTeX stylesheet, which is loaded from jsDelivr when mathematical formulas are present.
 - Everything runs locally in the browser; no chat content is uploaded anywhere.
 
