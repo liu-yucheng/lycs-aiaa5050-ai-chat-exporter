@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIAA5050 AI Chat Exporter
 // @namespace    lycs-aiaa5050-ai-chat-exporter
-// @version      1.3.6
+// @version      1.3.7
 // @description  Export selected AI chat messages to a standalone HTML file.
 // @author       Yucheng LIU
 // @license      AGPL-3.0-or-later
@@ -3444,6 +3444,9 @@ ${body}
     cacheDelay: 0,
     cacheStarted: false,
     cacheObserver: null,
+    sweeping: false,
+    sweepId: 0,
+    opening: false,
     autoTitle: 'AI Chat Export',
     titleEdited: false,
     lastUrl: '',
@@ -3787,7 +3790,7 @@ ${body}
    * @param {object[]} liveMessages The currently rendered messages.
    * @returns {void}
    */
-  function cacheMessageList(liveMessages) {
+  function cacheMessageList(liveMessages, reorder) {
     ensureMessageCacheSession();
     for (const message of liveMessages) {
       const key = messageCacheKey(message);
@@ -3797,6 +3800,10 @@ ${body}
       if (existing && existing.signature === signature) {
         const order = messageNumericOrder(message.rootNode || message.contentNode);
         if (order != null) existing.order = order;
+        if (reorder && existing.sweepId !== state.sweepId) {
+          existing.sequence = state.cacheSequence += 1;
+          existing.sweepId = state.sweepId;
+        }
         continue;
       }
       let snapshot = null;
@@ -3806,10 +3813,15 @@ ${body}
         snapshot = null;
       }
       if (!snapshot) continue;
-      snapshot.sequence = existing ? existing.sequence : (state.cacheSequence += 1);
+      if (reorder || !existing) {
+        snapshot.sequence = state.cacheSequence += 1;
+        snapshot.sweepId = state.sweepId;
+      } else {
+        snapshot.sequence = existing.sequence;
+      }
       state.messageCache.set(key, snapshot);
     }
-    while (state.messageCache.size > 1000) {
+    while (state.messageCache.size > 2000) {
       const oldest = state.messageCache.keys().next().value;
       state.messageCache.delete(oldest);
     }
@@ -3820,8 +3832,9 @@ ${body}
    *
    * @returns {void}
    */
-  function cacheRenderedMessages() {
+  function cacheRenderedMessages(reorder) {
     if (!state.adapter) return;
+    if (state.sweeping && !reorder) return;
     ensureMessageCacheSession();
     let liveMessages = [];
     try {
@@ -3829,7 +3842,7 @@ ${body}
     } catch {
       return;
     }
-    cacheMessageList(liveMessages);
+    cacheMessageList(liveMessages, reorder);
   }
 
   /**
@@ -3917,6 +3930,157 @@ ${body}
     schedule(0);
   }
 
+  /**
+   * Wait for a short time.
+   *
+   * @param {number} milliseconds The wait time.
+   * @returns {Promise<void>} A promise that resolves after the wait.
+   */
+  function waitForDelay(milliseconds) {
+    return new Promise((resolve) => setTimeout(resolve, milliseconds));
+  }
+
+  /**
+   * Return true when an element can scroll its chat content.
+   *
+   * @param {Element} element The candidate element.
+   * @returns {boolean} True when the element is a scroll container.
+   */
+  function isScrollableChatElement(element) {
+    if (!element || element.nodeType !== 1) return false;
+    if (element.clientHeight < 120) return false;
+    if (element.scrollHeight <= element.clientHeight + 8) return false;
+    try {
+      const style = getComputedStyle(element);
+      return /^(auto|scroll|overlay)$/i.test(style.overflowY);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Find the element that scrolls the chat messages.
+   *
+   * @param {object} adapter The active platform adapter.
+   * @returns {Element|null} The scroll container, or null.
+   */
+  function findChatScrollContainer(adapter) {
+    let root = null;
+    for (const selector of adapter.rootSelectors || []) {
+      try {
+        root = document.querySelector(selector);
+      } catch {
+        root = null;
+      }
+      if (root) break;
+    }
+    let node = root ? root.parentElement : null;
+    while (node && node !== document.body && node !== document.documentElement) {
+      if (isScrollableChatElement(node)) return node;
+      node = node.parentElement;
+    }
+    const scrolling = document.scrollingElement || document.documentElement;
+    return isScrollableChatElement(scrolling) ? scrolling : null;
+  }
+
+  /**
+   * Wait until the scroll height of a container stops changing.
+   *
+   * @param {Element} container The scroll container.
+   * @param {number} timeoutMs The maximum wait time.
+   * @returns {Promise<void>} A promise that resolves when the height is stable.
+   */
+  async function waitForScrollStability(container, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    let lastHeight = container.scrollHeight;
+    let stableCount = 0;
+    while (Date.now() < deadline) {
+      await waitForDelay(100);
+      const height = container.scrollHeight;
+      if (height === lastHeight) {
+        stableCount += 1;
+        if (stableCount >= 2) return;
+      } else {
+        stableCount = 0;
+        lastHeight = height;
+      }
+    }
+  }
+
+  /**
+   * Scroll the chat to the top and then to the bottom to cache every turn.
+   *
+   * @param {object} adapter The active platform adapter.
+   * @returns {Promise<void>} A promise that resolves when the sweep is complete.
+   */
+  async function sweepChatMessages(adapter) {
+    if (!adapter || state.sweeping) return;
+    const container = findChatScrollContainer(adapter);
+    cacheRenderedMessages();
+    if (!container || container.scrollHeight <= container.clientHeight * 1.2) return;
+    state.sweeping = true;
+    const originalTop = container.scrollTop;
+    const wasAtBottom = originalTop >= container.scrollHeight - container.clientHeight - 8;
+    const deadline = Date.now() + 120000;
+    toast('Caching all chat turns...');
+    try {
+      container.scrollTop = 0;
+      await waitForDelay(250);
+      await waitForScrollStability(container, 1500);
+      cacheRenderedMessages(true);
+      for (let pass = 0; pass < 3 && Date.now() < deadline; pass += 1) {
+        const beforeHeight = container.scrollHeight;
+        await waitForDelay(200);
+        if (container.scrollHeight <= beforeHeight) break;
+        container.scrollTop = 0;
+        await waitForDelay(200);
+        cacheRenderedMessages(true);
+      }
+      state.sweepId += 1;
+      state.cacheSequence = 0;
+      for (const snapshot of state.messageCache.values()) {
+        snapshot.sequence = 0;
+        snapshot.sweepId = 0;
+      }
+      cacheRenderedMessages(true);
+      let lastHeight = container.scrollHeight;
+      let lastTop = -1;
+      let stagnantSteps = 0;
+      let stepCount = 0;
+      while (Date.now() < deadline) {
+        cacheRenderedMessages(true);
+        const maxScroll = container.scrollHeight - container.clientHeight;
+        if (container.scrollTop >= maxScroll - 8) {
+          if (container.scrollHeight <= lastHeight) break;
+          lastHeight = container.scrollHeight;
+          await waitForDelay(200);
+          continue;
+        }
+        const step = Math.max(160, Math.round(container.clientHeight * 0.85));
+        container.scrollTop = Math.min(maxScroll, container.scrollTop + step);
+        await waitForDelay(150);
+        stepCount += 1;
+        if (stepCount % 10 === 0) toast(`Caching chat turns... (${state.messageCache.size})`);
+        if (Math.abs(container.scrollTop - lastTop) < 1) stagnantSteps += 1;
+        else {
+          stagnantSteps = 0;
+          lastTop = container.scrollTop;
+        }
+        if (stagnantSteps > 8) break;
+      }
+      container.scrollTop = container.scrollHeight;
+      await waitForDelay(250);
+      cacheRenderedMessages(true);
+    } finally {
+      if (wasAtBottom) container.scrollTop = container.scrollHeight;
+      else container.scrollTop = originalTop;
+      await waitForDelay(80);
+      cacheRenderedMessages(true);
+      state.sweeping = false;
+      toast(`Cached ${state.messageCache.size} chat turns.`);
+    }
+  }
+
   function scanAndRender() {
     const previousSelection = new Map(state.messages.map((message) => [message.key, message.selected]));
     const hadMessages = state.messages.length > 0;
@@ -3942,11 +4106,23 @@ ${body}
     renderMessageList();
   }
 
-  function openModal(fresh) {
-    if (!state.overlay) return;
-    stopPickMode();
-    if (fresh || !state.messages.length) scanAndRender();
-    setOverlay(true);
+  async function openModal(fresh) {
+    if (!state.overlay || state.opening) return;
+    state.opening = true;
+    try {
+      stopPickMode();
+      if (fresh) {
+        try {
+          await sweepChatMessages(state.adapter);
+        } catch (error) {
+          console.warn('[AI Chat Exporter] Could not cache all chat turns:', error);
+        }
+      }
+      if (fresh || !state.messages.length) scanAndRender();
+      setOverlay(true);
+    } finally {
+      state.opening = false;
+    }
   }
 
   function closeModal() {
