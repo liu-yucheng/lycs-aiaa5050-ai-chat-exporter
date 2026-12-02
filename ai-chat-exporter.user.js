@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AIAA5050 AI Chat Exporter
 // @namespace    lycs-aiaa5050-ai-chat-exporter
-// @version      1.3.7
+// @version      1.3.8
 // @description  Export selected AI chat messages to a standalone HTML file.
 // @author       Yucheng LIU
 // @license      AGPL-3.0-or-later
@@ -3640,8 +3640,11 @@ ${body}
     }
     if (existing) return existing;
     const text = normalizeText(root && (root.innerText || root.textContent) || '');
-    const prefix = Array.from(text).slice(0, 120).join('');
-    const key = `${message.role}|text:${prefix}`;
+    const characters = Array.from(text);
+    const textKey = characters.length <= 240
+      ? characters.join('')
+      : `${characters.slice(0, 120).join('')}|${textSignature(text)}`;
+    const key = `${message.role}|text:${textKey}`;
     try {
       if (root) state.liveMessageKeys.set(root, key);
     } catch {
@@ -4008,6 +4011,49 @@ ${body}
   }
 
   /**
+   * Wait until the scroll height changes or the timeout ends.
+   *
+   * @param {Element} container The scroll container.
+   * @param {number} timeoutMs The maximum wait time.
+   * @returns {Promise<boolean>} True when the scroll height changed.
+   */
+  async function waitForHeightChange(container, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    const initialHeight = container.scrollHeight;
+    while (Date.now() < deadline) {
+      await waitForDelay(100);
+      if (container.scrollHeight !== initialHeight) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Scroll to the top until the oldest messages stop loading.
+   *
+   * @param {Element} container The scroll container.
+   * @param {number} deadline The time limit.
+   * @returns {Promise<void>} A promise that resolves when older messages are loaded.
+   */
+  async function loadOlderMessages(container, deadline) {
+    let stablePasses = 0;
+    while (Date.now() < deadline && stablePasses < 4) {
+      container.scrollTop = 1;
+      await waitForDelay(80);
+      container.scrollTop = 0;
+      const beforeHeight = container.scrollHeight;
+      const changed = await waitForHeightChange(container, 1500);
+      cacheRenderedMessages(true);
+      if (changed || container.scrollHeight > beforeHeight + 2) {
+        stablePasses = 0;
+        await waitForScrollStability(container, 1500);
+        cacheRenderedMessages(true);
+      } else {
+        stablePasses += 1;
+      }
+    }
+  }
+
+  /**
    * Scroll the chat to the top and then to the bottom to cache every turn.
    *
    * @param {object} adapter The active platform adapter.
@@ -4024,18 +4070,11 @@ ${body}
     const deadline = Date.now() + 120000;
     toast('Caching all chat turns...');
     try {
-      container.scrollTop = 0;
-      await waitForDelay(250);
-      await waitForScrollStability(container, 1500);
+      await loadOlderMessages(container, Math.min(deadline, Date.now() + 90000));
+      await waitForDelay(400);
       cacheRenderedMessages(true);
-      for (let pass = 0; pass < 3 && Date.now() < deadline; pass += 1) {
-        const beforeHeight = container.scrollHeight;
-        await waitForDelay(200);
-        if (container.scrollHeight <= beforeHeight) break;
-        container.scrollTop = 0;
-        await waitForDelay(200);
-        cacheRenderedMessages(true);
-      }
+      await waitForDelay(150);
+      cacheRenderedMessages(true);
       state.sweepId += 1;
       state.cacheSequence = 0;
       for (const snapshot of state.messageCache.values()) {
